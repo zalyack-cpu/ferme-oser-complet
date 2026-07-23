@@ -1,0 +1,35 @@
+{
+  "name": "Ferme Oser — Boutique",
+  "short_name": "Ferme Oser",
+  "description": "Volailles fermières en vente directe — commande, suivi de livraison et espace client.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#FAF8F3",
+  "theme_color": "#6B7A4F",
+  "lang": "fr",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ],
+  "shortcuts": [
+    {
+      "name": "Recommander",
+      "short_name": "Recommander",
+      "url": "./?action=recommander",
+      "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Suivre ma commande",
+      "short_name": "Suivi",
+      "url": "./?action=suivi",
+      "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Catalogue",
+      "short_name": "Catalogue",
+      "url": "./?action=catalogue",
+      "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+# Cloudflare Pages lit ce fichier automatiquement (aucune config serveur à
+# faire) — il doit être à la RACINE du dossier déployé (même niveau que
+# index.html), donc dans boutique/ pour ce projet.
+#
+# Objectif principal (CDC §5.3) : sw.js et manifest.json ne doivent JAMAIS
+# être mis en cache par le navigateur, sinon une mise à jour du Service
+# Worker ou des raccourcis PWA peut mettre des heures/jours à se propager
+# chez les visiteurs.
+
+/sw.js
+  Cache-Control: no-cache
+
+/manifest.json
+  Cache-Control: no-cache
+
+# En-têtes de sécurité de base, appliqués à toutes les pages du site.
+# Pas de Content-Security-Policy ici : la boutique charge des scripts
+# externes (Firebase, Google Fonts) et embarque beaucoup de style inline —
+# écrire une CSP correcte demande de lister précisément chaque source
+# externe utilisée, à faire dans un second temps si tu veux la renforcer.
+/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: strict-origin-when-cross-origin

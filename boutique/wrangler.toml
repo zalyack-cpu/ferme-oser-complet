@@ -1,0 +1,27 @@
+# wrangler.toml — projet Cloudflare Pages "boutique" (ferme-oser-boutique)
+# Ce fichier ne concerne QUE le site boutique : c'est le seul des deux qui
+# contient un dossier functions/. Le site admin n'a pas besoin de
+# wrangler.toml (pas de Functions côté admin — il appelle celles de la
+# boutique à distance en HTTPS).
+#
+# ⚠️ NE JAMAIS mettre de secrets ici (FIREBASE_PRIVATE_KEY, etc.) — ce
+# fichier est commité dans Git. Les secrets se configurent uniquement via
+# le Dashboard Cloudflare (Pages → Settings → Environment variables) ou
+# avec :
+#   wrangler pages secret put FIREBASE_PRIVATE_KEY --project-name=ferme-oser-boutique
+
+name = "ferme-oser-boutique"
+compatibility_date = "2026-07-01"
+
+# Racine du site statique servi par Pages (index.html, manifest.json,
+# sw.js, functions/ à la racine du repo/dossier connecté).
+pages_build_output_dir = "."
+
+# Namespace KV pour le rate-limiting par IP (voir functions/_lib/rate-limit.js).
+# Remplacer "id" par l'ID réel après création du namespace :
+#   wrangler kv namespace create RATE_LIMIT_KV
+# (fail-open si non lié : les Functions marchent quand même, juste sans
+# limitation de débit — voir README.md dans functions/).
+[[kv_namespaces]]
+binding = "RATE_LIMIT_KV"
+id = "REMPLACER_PAR_ID_NAMESPACE_KV"

@@ -1,0 +1,680 @@
+rules_version = '2';
+
+// ══════════════════════════════════════════════════════════════════════
+// FERME OSER — Règles Firestore v11 — Permissions granulaires par page/action
+// Admins permanents (compte de secours, ne peuvent pas être rétrogradés) :
+//   admin@fermeoser.bf et zalle@fermeoser.bf
+// Tous les autres comptes (y compris yack@fermeoser.bf) sont gérés
+// exclusivement via la page "Utilisateurs & Rôles" (collection utilisateurs).
+// Boutique : visiteurs NON authentifiés peuvent passer commande.
+//
+// NOUVEAU EN v8 : les restrictions par page/action ne sont plus seulement
+// appliquées côté UI (index.html) — elles sont désormais vérifiées ici
+// aussi, côté serveur, via hasPageAccess()/hasAccess(). Un agent ne peut
+// lire/écrire que les collections correspondant à ses pages/actions
+// réellement autorisées (permissions personnalisées définies par l'admin
+// dans l'écran "Utilisateurs & Rôles", ou défaut de son rôle sinon).
+// Le tableau de bord ('dashboard') n'est dans aucune liste de pages par
+// défaut sauf celle de l'admin : un agent ne peut donc plus lire les
+// collections sensibles qui alimentent le TDB (ex: finances) sans
+// permission explicite, même en contournant l'UI.
+//
+// NOUVEAU EN v10 — CORRECTIFS SÉCURITÉ :
+//  1. /produits/{id} : suppression de la décrémentation de stock par visiteur
+//     anonyme. Un bot pouvait épuiser tous les stocks en boucle (pas de
+//     rate-limit possible côté Firestore Rules). La décrémentation est
+//     déplacée dans la Pages Function /api/decrementer-stock avec idempotence.
+//     Côté boutique, supprimer l'appel updateDoc sur /produits après commande.
+//  2. /clients_auth/{authId} : allow get conditionné au format strict de
+//     l'authId (regex ^[0-9]{6,12}_[a-f0-9]{64}$) au lieu de `if true`.
+//     Risque résiduel de brute force documenté ; mitigation recommandée :
+//     Pages Function avec rate-limit (voir /api/verifier-mdp) ou migration vers Firebase Auth.
+//  3. /avis/{id} : validation renforcée à la création — nom (≤100 chars) et
+//     commentaire (≤2000 chars) désormais typés et bornés en longueur.
+//  4. /config/{docId} catch-all : lecture fermée par défaut (isAdmin()) pour
+//     éviter qu'un futur document config non listé soit public par héritage.
+//  5. /abonnements/{id} : validation renforcée — items/produits, fréquence et
+//     nom/prénom désormais exigés en plus du tel non vide.
+//
+// NOUVEAU EN v11 — CORRECTIFS SÉCURITÉ :
+//  1. /clients_auth/{authId} : accès public (get/create) entièrement retiré.
+//     FAILLE FERMÉE : l'ancien "allow create" n'exigeait aucune preuve de
+//     l'ancien mot de passe — n'importe qui pouvait injecter une nouvelle
+//     preuve pour le tel d'un client déjà inscrit = prise de compte totale.
+//     Vérification et écriture passent désormais exclusivement par les
+//     Pages Functions /api/verifier-mdp / /api/definir-mdp
+//     (compte de service Google, rate-limit serveur réel de 5 tentatives/15 min).
+//  2. /password_resets/{tel} (nouvelle collection) : écriture interdite au
+//     client, gérée uniquement par `demanderResetMotDePasse` côté serveur.
+//  3. /config/notif_admin : bornage des champs numériques/texte (montant,
+//     tailles de chaînes) pour limiter le spam sur ce chemin public.
+//  4. /produits/{id} : commentaire mis à jour — la restitution de stock à
+//     l'annulation d'une commande est gérée par `onCommandeAnnulee`.
+//
+// NOUVEAU EN v13 — MIGRATION AUTH CLIENT (Firebase Auth réel) :
+//  1. /clients/{id} : ajout d'une voie de lecture/création basée sur
+//     request.auth.uid (Firebase Auth réel, email fictif
+//     {tel}@clients.fermeoser.bf), EN PLUS de l'ancienne voie tel-based
+//     (conservée temporairement pour la transition — un client déjà
+//     "connecté" localement mais pas encore ré-authentifié via le nouveau
+//     flux doit rester fonctionnel jusqu'à sa prochaine connexion).
+//  2. /clients_auth/{authId} : inchangé pour l'instant (les comptes
+//     existants sont migrés hors-ligne par script vers Firebase Auth à
+//     partir de leur hash déjà stocké ici — voir migration-auth-clients.js
+//     — sans jamais avoir besoin du mot de passe en clair). Cette
+//     collection et ses règles seront retirées dans un nettoyage futur,
+//     une fois la transition confirmée terminée (plus aucune écriture
+//     observée dessus).
+//
+// NOUVEAU EN v12 — CORRECTIF FONCTIONNEL/SÉCURITÉ :
+//  1. /clients_auth/{authId} : le "allow create: if false" posé en v11 pour
+//     fermer la prise de compte publique bloquait AUSSI l'admin/agent, alors
+//     que la maintenance (définir/réinitialiser le mot de passe d'un client
+//     depuis l'admin, cf. saveClient()) en a légitimement besoin. Réouverture
+//     ciblée : create autorisé uniquement si hasAccess('clients','update'),
+//     avec validation stricte du format de l'ID et de sa cohérence avec le
+//     champ "tel" du document. La voie publique (client anonyme) reste
+//     fermée et continue de passer exclusivement par la Pages Function
+//     /api/definir-mdp.
+//
+// CORRECTIFS v9 (conservés) :
+//  1. /utilisateurs/{id} : fermeture d'une faille d'élévation de privilèges
+//     (delete de son propre profil + recréation avec role:'admin'). Le rôle
+//     'admin' est désormais explicitement interdit à la création/suppression
+//     en self-service, peu importe ce que l'appelant envoie comme données.
+//  2. Suppression de la collection legacy /users/{userId} (doublon non
+//     utilisé de /utilisateurs, qui permettait une auto-élévation au rôle
+//     'Agent' sans aucune validation par un admin).
+//  3. /commandes, /clients, /abonnements : remplacement des validations
+//     hasAny() trop permissives par des conditions exigeant réellement les
+//     champs structurants (notamment un téléphone non vide), pour éviter
+//     la création de documents incomplets ou exploitables par un visiteur
+//     non authentifié.
+//  4. /config/notif_admin : fusion d'une règle write dupliquée (même
+//     comportement, code plus lisible).
+// ══════════════════════════════════════════════════════════════════════
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isDesignatedAdmin() {
+      return request.auth != null && (
+        request.auth.token.email == 'admin@fermeoser.bf' ||
+        request.auth.token.email == 'zalle@fermeoser.bf'
+      );
+    }
+
+    // ── AUTO-MIGRATION /utilisateurs — vérification d'un profil source réel ──
+    // 🔒 CORRECTIF SÉCURITÉ CRITIQUE : voir commentaire détaillé sur la règle
+    // "create" de /utilisateurs/{id} plus bas. Ces fonctions vérifient que la
+    // fiche que l'appelant tente de créer sous son propre uid est une copie
+    // fidèle d'un profil DÉJÀ créé par un admin sous un autre ID — jamais une
+    // fabrication de toutes pièces par un simple compte authentifié (client
+    // ou agent) qui s'auto-attribuerait un rôle/pages/actions.
+    function migrationSourceId() {
+      return request.resource.data.get('_migreDepuis', '');
+    }
+    function migrationSourceExists() {
+      return migrationSourceId() is string && migrationSourceId() != '' &&
+        exists(/databases/$(database)/documents/utilisateurs/$(migrationSourceId()));
+    }
+    function migrationSource() {
+      return get(/databases/$(database)/documents/utilisateurs/$(migrationSourceId())).data;
+    }
+
+    // ── Accès Firestore au profil, centralisé sur un seul chemin ──
+    // Cloud Firestore met en cache le résultat de get()/exists() pour un
+    // même chemin de document pendant toute la durée d'une évaluation de
+    // règle (documentation officielle Firestore Security Rules) : même si
+    // profileDoc() est appelée depuis plusieurs fonctions ci-dessous, un
+    // seul accès document est réellement compté pour le quota de get()
+    // par requête. On centralise quand même sur UN SEUL chemin (et non
+    // plusieurs get() différents) pour rester certain de bénéficier de ce
+    // cache et garder le code lisible.
+    function profileDoc() {
+      return get(/databases/$(database)/documents/utilisateurs/$(request.auth.uid));
+    }
+
+    function hasProfile() {
+      return request.auth != null && profileDoc().exists;
+    }
+
+    // Le profil de l'utilisateur connecté, dans la collection "utilisateurs"
+    // (gérée depuis l'écran Utilisateurs & Rôles de l'app).
+    function myProfile() {
+      return profileDoc().data;
+    }
+
+    function isAdminRole() {
+      return request.auth != null && hasProfile() &&
+             myProfile().role == 'admin' &&
+             myProfile().actif != false;
+    }
+
+    function isAdmin() {
+      return isDesignatedAdmin() || isAdminRole();
+    }
+
+    // Tout utilisateur avec un profil actif (rôle quelconque autre qu'admin).
+    function isAgent() {
+      return request.auth != null && hasProfile() &&
+             myProfile().role != 'admin' &&
+             myProfile().actif != false;
+    }
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // ── DÉFAUTS DE PAGES PAR RÔLE (miroir serveur de ROLES_DEF côté UI) ──
+    // Cette table doit rester synchronisée avec la constante ROLES_DEF de
+    // index.html. Elle ne sert que de valeur PAR DÉFAUT : si l'admin a
+    // défini des permissions personnalisées sur le profil de l'utilisateur
+    // (champ "pages" du document /utilisateurs/{uid}, rempli depuis l'écran
+    // "Utilisateurs & Rôles"), ce sont elles qui priment — exactement comme
+    // côté client. 'dashboard' est volontairement absent de toutes les
+    // listes par défaut sauf 'admin' : un agent ne voit le tableau de bord
+    // global que si l'admin lui a explicitement coché cette page.
+    function defaultPagesForRole(role) {
+      return role == 'eleveur' ? ['elevage','couvoir','aliment','sante','ration','reproducteurs','alertes','planning','veterinaire'] :
+        role == 'commercial' ? ['produits','commandes','clients','avis','promos','livraisons','analytics','crm','marche'] :
+        role == 'technicien' ? ['elevage','couvoir','aliment','sante','ration','alertes','planning'] :
+        role == 'veterinaire' ? ['elevage','sante','couvoir','aliment','alertes','veterinaire'] :
+        role == 'comptable' ? ['finances','commandes','marche','rapports','analytics'] :
+        role == 'caissier' ? ['marche','commandes'] :
+        [];
+    }
+
+    // ── DÉFAUTS D'ACTIONS PAR RÔLE (miroir serveur de ROLES_DEF.actions) ──
+    function defaultActionsForRole(role) {
+      return role == 'eleveur' ? ['create','read','update','delete','export'] :
+        role == 'commercial' ? ['create','read','update','export','publish'] :
+        role == 'technicien' ? ['create','read','update','delete'] :
+        role == 'veterinaire' ? ['create','read','update'] :
+        role == 'comptable' ? ['read','export'] :
+        role == 'caissier' ? ['create','read','update'] :
+        [];
+    }
+
+    // Pages effectivement autorisées pour l'utilisateur connecté : celles
+    // de son profil si le champ "pages" existe (permissions personnalisées
+    // définies par l'admin), sinon celles par défaut de son rôle. Repose
+    // uniquement sur myProfile() (donc sur le même get() déjà mémorisé par
+    // profileDoc()) — pas d'accès Firestore supplémentaire.
+    function myPages() {
+      return hasProfile()
+        ? myProfile().get('pages', defaultPagesForRole(myProfile().get('role', 'commercial')))
+        : [];
+    }
+
+    function myActions() {
+      return hasProfile()
+        ? myProfile().get('actions', defaultActionsForRole(myProfile().get('role', 'commercial')))
+        : [];
+    }
+
+    // Vrai si l'utilisateur connecté a le droit de voir la page donnée :
+    // admin = accès total inconditionnel ; agent = doit avoir cette page
+    // dans ses permissions effectives (custom ou défaut du rôle) ET être
+    // actif. Sert à protéger les collections dont la lecture/écriture doit
+    // être restreinte à un sous-ensemble de rôles précis (ex: finances).
+    function hasPageAccess(page) {
+      return isAdmin() || (isAgent() && page in myPages());
+    }
+
+    // Vrai si l'utilisateur a la page ET l'action requise (ex: page
+    // 'elevage' + action 'delete' pour pouvoir supprimer un lot). admin
+    // garde un accès total inconditionnel.
+    function hasAccess(page, action) {
+      return isAdmin() || (isAgent() && page in myPages() && action in myActions());
+    }
+
+    // ── COLLECTIONS INTERNES FERME ────────────────────────────────
+    // Chaque collection est désormais protégée par hasPageAccess('<page>'),
+    // miroir serveur de canSee() côté UI : un agent ne peut lire/écrire que
+    // les collections correspondant aux pages réellement cochées pour lui
+    // (custom) ou par défaut pour son rôle. isAdmin() garde un accès total.
+
+    match /finances/{id} {
+      allow read, write: if isAdmin();
+      allow read: if hasPageAccess('finances');
+    }
+    match /lots/{id} {
+      allow read, write: if isAdmin();
+      allow read: if hasPageAccess('elevage');
+      allow create: if hasAccess('elevage', 'create');
+      allow update: if hasAccess('elevage', 'update');
+      allow delete: if hasAccess('elevage', 'delete');
+    }
+    match /aliments/{id} {
+      allow read, write: if isAdmin();
+      allow read: if hasPageAccess('aliment');
+      allow create: if hasAccess('aliment', 'create');
+      allow update: if hasAccess('aliment', 'update');
+      allow delete: if hasAccess('aliment', 'delete');
+    }
+    match /sante/{id} {
+      allow read, write: if isAdmin();
+      allow read: if hasPageAccess('sante');
+      allow create: if hasAccess('sante', 'create');
+      allow update: if hasAccess('sante', 'update');
+      allow delete: if hasAccess('sante', 'delete');
+    }
+    match /rations/{id} {
+      allow read, write: if isAdmin();
+      allow read: if hasPageAccess('ration');
+      allow create: if hasAccess('ration', 'create');
+      allow update: if hasAccess('ration', 'update');
+      allow delete: if hasAccess('ration', 'delete');
+    }
+    match /incubations/{id} {
+      allow read, write: if isAdmin();
+      allow read: if hasPageAccess('couvoir');
+      allow create: if hasAccess('couvoir', 'create');
+      allow update: if hasAccess('couvoir', 'update');
+      allow delete: if hasAccess('couvoir', 'delete');
+    }
+    match /reproducteurs/{id} {
+      allow read, write: if isAdmin();
+      allow read: if hasPageAccess('reproducteurs');
+      allow create: if hasAccess('reproducteurs', 'create');
+      allow update: if hasAccess('reproducteurs', 'update');
+      allow delete: if hasAccess('reproducteurs', 'delete');
+    }
+    match /accouplements/{id} {
+      allow read, write: if isAdmin();
+      allow read: if hasPageAccess('reproducteurs');
+      allow create: if hasAccess('reproducteurs', 'create');
+      allow update: if hasAccess('reproducteurs', 'update');
+      allow delete: if hasAccess('reproducteurs', 'delete');
+    }
+    match /taches/{id} {
+      allow read, write: if isAdmin();
+      allow read: if hasPageAccess('planning');
+      allow create: if hasAccess('planning', 'create');
+      allow update: if hasAccess('planning', 'update');
+      allow delete: if hasAccess('planning', 'delete');
+    }
+    match /ventes_marche/{id} {
+      allow read, write: if isAdmin();
+      allow read: if hasPageAccess('marche');
+      allow create: if hasAccess('marche', 'create');
+      allow update: if hasAccess('marche', 'update');
+      allow delete: if hasAccess('marche', 'delete');
+    }
+    match /registre_entrees/{id} {
+      allow read, write: if isAdmin();
+      allow read: if hasPageAccess('registre');
+      allow create: if hasAccess('registre', 'create');
+      allow update: if hasAccess('registre', 'update');
+      allow delete: if hasAccess('registre', 'delete');
+    }
+    match /alertes/{id} {
+      allow read, write: if isAdmin();
+      allow read: if hasPageAccess('alertes');
+      allow create: if hasAccess('alertes', 'create');
+      allow update: if hasAccess('alertes', 'update');
+      allow delete: if hasAccess('alertes', 'delete');
+    }
+    match /utilisateurs/{id} {
+      allow read, write: if isAdmin();
+      // Lecture pour un agent : uniquement s'il a accès à la page
+      // "utilisateurs" (réservée par défaut à l'admin — un agent normal
+      // n'a aucune raison de lister tous les profils de l'équipe).
+      allow read: if hasPageAccess('utilisateurs');
+      // Un utilisateur authentifié sans profil encore migré sous son UID doit
+      // pouvoir lire la collection le temps de retrouver SON PROPRE document
+      // (par email) afin de se migrer automatiquement à la première connexion.
+      // Il ne peut lire que les documents qui correspondent à son propre email.
+      allow read: if isAuthenticated() && resource.data.email == request.auth.token.email;
+      // Auto-migration au premier login : un utilisateur authentifié peut
+      // recréer SON PROPRE profil sous son UID (copie conforme d'un profil
+      // existant créé par un admin sous un ID aléatoire), à condition que ce
+      // profil corresponde bien à son propre email.
+      // 🔒 CORRECTIF SÉCURITÉ CRITIQUE : l'ancienne règle ne vérifiait QUE
+      // l'email (auto-déclaré par l'appelant lui-même dans les données qu'il
+      // envoie) et que role != 'admin'. Elle ne vérifiait JAMAIS qu'un profil
+      // légitime, créé par un admin, existait déjà pour cet email.
+      // ⚠️ FAILLE : les comptes CLIENTS sont eux aussi de vrais comptes
+      // Firebase Auth (email fictif {tel}@clients.fermeoser.bf — voir
+      // migration v13 ci-dessus). N'IMPORTE QUEL client inscrit sur la
+      // boutique pouvait donc, depuis la console du navigateur, écrire
+      // setDoc(doc(db,'utilisateurs', sonPropreUid), { email: sonEmail,
+      // role:'commercial', pages:[...tout...], actions:[...tout...],
+      // actif:true }) — cette écriture passait la règle telle quelle, et
+      // hasAccess()/hasPageAccess() lui accordaient alors un accès staff
+      // complet (clients, commandes, produits, lecture finances, etc.),
+      // sans AUCUNE validation par un admin. Élévation de privilèges totale
+      // et silencieuse pour n'importe quel visiteur inscrit.
+      // On exige désormais que la fiche créée soit une copie fidèle d'un
+      // profil DÉJÀ existant (créé par un admin sous un ID aléatoire, via
+      // addDoc côté saveUser()) — jamais une fabrication de toutes pièces :
+      // le champ _migreDepuis doit pointer vers ce profil réel (même email,
+      // pas admin), et role/pages/actions/actif doivent être IDENTIQUES à ce
+      // qui s'y trouve déjà — pas juste "présents", réellement recopiés.
+      // ⚠️ Nécessite le correctif correspondant côté index.html
+      // (window.loadUserRole) : ajouter `_migreDepuis: userDoc.id` aux
+      // données passées à setDoc() lors de l'auto-migration.
+      allow create: if isAuthenticated() && request.auth.uid == id &&
+        request.resource.data.email == request.auth.token.email &&
+        request.resource.data.role != 'admin' &&
+        migrationSourceExists() &&
+        migrationSource().email == request.auth.token.email &&
+        migrationSource().role != 'admin' &&
+        request.resource.data.role == migrationSource().role &&
+        request.resource.data.get('pages', []) == migrationSource().get('pages', []) &&
+        request.resource.data.get('actions', []) == migrationSource().get('actions', []) &&
+        request.resource.data.get('actif', true) == migrationSource().get('actif', true);
+      // 🔒 CORRECTIF SÉCURITÉ (v9) : un agent peut toujours supprimer SON
+      // PROPRE document (cas légitime : nettoyage d'un profil migré sous un
+      // mauvais UID), mais JAMAIS si ce document porte le rôle 'admin'.
+      // Ceci ferme la chaîne d'attaque delete (de son propre profil admin)
+      // → create (avec role modifié) : combiné au correctif ci-dessus, un
+      // agent ne peut plus ni supprimer ni recréer un profil admin sous son
+      // propre UID.
+      allow delete: if isAuthenticated() &&
+        resource.data.email == request.auth.token.email &&
+        resource.data.role != 'admin';
+    }
+
+    // ── COLLECTIONS PARTAGÉES ─────────────────────────────────────
+
+    match /produits/{id} {
+      allow read: if true;
+      // 🔒 SÉCURITÉ MAXIMALE : remplace l'ancien "allow write: if isAdmin()"
+      // qui contredisait l'UI (ROLES_DEF donne à 'commercial' les actions
+      // create/update sur 'produits', mais cette règle les bloquait
+      // systématiquement côté serveur). hasAccess() applique exactement
+      // les mêmes permissions par rôle que côté admin.html, sans jamais
+      // élargir l'accès au-delà de ce que l'UI propose déjà — 'delete'
+      // reste réservé à isAdmin() car aucun rôle non-admin ne l'a dans
+      // ses actions par défaut, et c'est l'opération la plus destructive.
+      allow create: if hasAccess('produits', 'create');
+      // 🔒 CORRECTIF SÉCURITÉ (v10) : la décrémentation de stock par un visiteur
+      // anonyme a été SUPPRIMÉE. L'ancienne règle empêchait les manipulations de
+      // prix mais ne bloquait pas un bot qui aurait pu épuiser tous les stocks en
+      // boucle (aucun rate-limit possible côté Firestore Rules).
+      // La décrémentation est désormais effectuée EXCLUSIVEMENT par la Pages
+      // Function /api/decrementer-stock (functions/api/), appelée juste après la création
+      // d'une commande, avec vérification du lien commande ↔ produit et
+      // idempotence via le champ `_stockDeduit` sur la commande. La fonction
+      // /api/restock-annulation restitue symétriquement le stock si la commande
+      // passe au statut "annulée" (idempotence via `_stockRestitue`).
+      // ✅ FAIT : l'appel updateDoc sur /produits après commande a été retiré
+      // de index.html — la Pages Function /api/decrementer-stock s'en charge désormais.
+      allow update: if hasAccess('produits', 'update');
+      allow delete: if isAdmin();
+    }
+
+    match /promos/{id} {
+      allow read: if true;
+      // 🔒 SÉCURITÉ MAXIMALE : même correction que /produits ci-dessus.
+      allow create: if hasAccess('promos', 'create');
+      allow update: if hasAccess('promos', 'update');
+      allow delete: if isAdmin();
+    }
+
+    // Commandes — création publique (boutique sans auth), admin gère tout
+    match /commandes/{id} {
+      allow read: if hasPageAccess('commandes');
+      // ✅ Lecture publique ciblée d'une commande précise (un get() document
+      // unique, jamais une lecture de toute la collection) : utilisée pour
+      // le suivi public par référence (rechercherCommande) ET pour
+      // "Mes commandes" dans l'espace client (renderMonCompte résout
+      // chaque référence connue de currentClient.commandes via getDoc()).
+      // Impossible d'énumérer ou de lister les commandes d'autrui sans
+      // déjà connaître chaque référence individuellement.
+      // ⚠️ Condition pour que cette règle soit sûre : le document DOIT être
+      // créé avec l'ID Firestore = la référence (ex: setDoc(doc(db,
+      // 'commandes', ref), data) ), et plus addDoc() avec un ID auto-généré
+      // — sinon id != ref et cette règle ne match jamais (ce qui n'est pas
+      // dangereux en soi, juste inutile : voir migration-commandes.js pour
+      // les commandes créées avant ce correctif).
+      allow get: if id == resource.data.ref;
+      // 🔒 CORRECTIF SÉCURITÉ (v9) : hasAny -> hasAll. L'ancienne règle
+      // n'exigeait qu'UN SEUL de ces 4 champs (ex: juste "total"), ce qui
+      // permettait de créer des commandes incomplètes/cassées (sans ref,
+      // donc illisibles ensuite par allow get: if id == resource.data.ref).
+      // hasAll exige désormais la présence des 4 champs structurants.
+      allow create: if request.resource.data.keys().hasAll(['ref', 'tel', 'total', 'items']) &&
+        request.resource.data.ref is string &&
+        request.resource.data.ref.size() > 0 &&
+        request.resource.data.tel is string &&
+        request.resource.data.total is number &&
+        request.resource.data.total > 0 &&
+        request.resource.data.items is list &&
+        request.resource.data.items.size() > 0 &&
+        // 🔒 GARDE-FOU (pas une validation exacte, Firestore Rules ne peut pas
+        // sommer une liste) : on bloque au moins le cas grossier où le total
+        // est ridiculement bas par rapport au nombre d'items (ex: 5 articles
+        // pour 100 FCFA). PRIX_MIN_PLAUSIBLE doit être <= au prix réel le
+        // plus bas de ton catalogue, sinon ça bloquerait des commandes
+        // légitimes. À ajuster si tu ajoutes un produit moins cher.
+        request.resource.data.total >= request.resource.data.items.size() * 500;
+      // 🔒 SÉCURITÉ MAXIMALE : un agent (non-admin) avec hasAccess('commandes',
+      // 'update') ne peut modifier QUE statut/notes/paiement/updatedAt — pas
+      // le montant, la référence, ni les informations client. Ces champs
+      // sensibles (capables de masquer une fraude comptable ou de
+      // détourner une commande vers un autre client) restent réservés à
+      // isAdmin(). admin garde un update total inconditionnel.
+      // 🔧 CORRECTIF (ajout horodatage) : updateCommandeStatut() écrit
+      // désormais aussi 'historique' (arrayUnion) à chaque changement de
+      // statut — ajouté à la liste autorisée pour un agent non-admin,
+      // sinon l'écriture entière échoue (hasOnly() est all-or-nothing) dès
+      // qu'un agent (pas admin) change un statut.
+      allow update: if isAdmin() || (
+        hasAccess('commandes', 'update') &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['statut', 'notes', 'paiement', 'updatedAt', 'historique'])
+      );
+      allow delete: if isAdmin();
+    }
+
+    // Clients — création publique (auto-enregistrement boutique)
+    // ⚠️ Le champ "password" (hash) NE DOIT JAMAIS être écrit dans ce document
+    // : depuis la migration vers Firebase Auth, l'identité du client est
+    // prouvée par uid == request.auth.uid, jamais par un mot de passe stocké
+    // ici ou ailleurs en Firestore.
+    match /clients/{id} {
+      allow read: if hasPageAccess('clients');
+      // 🔒 CORRECTIF SÉCURITÉ : la voie "id == resource.data.tel" (lecture
+      // publique par numéro de téléphone, sans authentification) a été
+      // retirée. Elle permettait d'énumérer par script tous les numéros de
+      // téléphone possibles et de récupérer le document client complet
+      // (email, quartier, historique de commandes, parrainage...) — un
+      // get() par ID n'étant soumis à aucun rate-limit côté règles
+      // Firestore. Le seul cas d'usage légitime qui en dépendait
+      // (formulaire "mot de passe oublié" de la boutique, AVANT
+      // authentification) passe désormais par /api/rechercher-client
+      // (Pages Function, compte de service, rate-limitée par IP, et qui ne
+      // renvoie que prénom/nom/tel — jamais le document complet). Le cas
+      // post-authentification (récupérer sa propre fiche juste après
+      // signInWithEmailAndPassword) reste couvert par la voie ci-dessous.
+      allow get: if isAuthenticated() && resource.data.uid == request.auth.uid;
+      // 🔒 CORRECTIF SÉCURITÉ (v9) : l'ancienne règle (hasAny) acceptait un
+      // document ne contenant QUE 'nom', sans aucun téléphone — alors que
+      // tel/telephone sert d'ID document (_telId()).
+      // On exige désormais explicitement : (tel OU telephone) non vide, ET
+      // au moins un nom/prénom — tout en gardant le mot de passe interdit.
+      // ✅ MIGRATION AUTH CLIENT (v13) : un "uid" peut être inclus dès la
+      // création (nouvelle inscription via Firebase Auth, voir sInscrire())
+      // À CONDITION qu'il corresponde à l'appelant authentifié — empêche de
+      // forger un document revendiquant le uid d'un tiers.
+      allow create: if (
+        (request.resource.data.get('tel', '') is string && request.resource.data.get('tel', '').size() > 0) ||
+        (request.resource.data.get('telephone', '') is string && request.resource.data.get('telephone', '').size() > 0)
+      ) &&
+        request.resource.data.keys().hasAny(['prenom', 'nom']) &&
+        !request.resource.data.keys().hasAny(['password']) &&
+        (!('uid' in request.resource.data) ||
+          (isAuthenticated() && request.resource.data.uid == request.auth.uid));
+      // 🔒 SÉCURITÉ MAXIMALE : "password" était interdit à la création mais
+      // pas explicitement à la mise à jour — un client authentifié (uid ==
+      // resource.data.uid) aurait pu réécrire ce champ directement ici.
+      // Cette interdiction s'applique à TOUTE update, y compris celles
+      // faites par hasAccess('clients','update') (admin/agent) : aucun mot
+      // de passe ni hash ne doit jamais être stocké sur ce document —
+      // l'identité du client repose exclusivement sur Firebase Auth (uid).
+      allow update: if (hasAccess('clients', 'update') ||
+        (isAuthenticated() && resource.data.uid == request.auth.uid)) &&
+        !request.resource.data.keys().hasAny(['password']);
+      allow delete: if isAdmin();
+    }
+
+    // 🔒 SUPPRIMÉ — clients_auth : cette collection (ancien système
+    // d'authentification par hash, remplacé par Firebase Auth réel) n'est
+    // plus lue ni écrite nulle part : boutique.html confirme que
+    // window._callVerifierMdp (le seul appelant possible côté client) est
+    // défini mais n'est JAMAIS invoqué — seul signInWithEmailAndPassword
+    // est utilisé. La Pages Function /api/verifier-mdp.js doit être
+    // supprimée du projet, et la collection clients_auth purgée en base ;
+    // aucune règle n'est donc plus nécessaire ici. Si un ancien document
+    // subsiste après la purge, l'absence de règle "match" bloque tout accès
+    // par défaut (Firestore refuse tout ce qui n'est couvert par aucune
+    // règle "match" explicite).
+
+    // Réinitialisation de mot de passe — code à usage unique généré et
+    // vérifié exclusivement côté serveur (Pages Function
+    // `demanderResetMotDePasse` / `definirMotDePasseClient`). Aucun accès
+    // client direct : si ce document était écrivable publiquement, un
+    // attaquant pourrait y injecter son propre code pour le numéro de
+    // téléphone d'un tiers et prendre le contrôle de son compte.
+    match /password_resets/{tel} {
+      allow read: if hasAccess('clients', 'update');
+      allow write: if false;
+    }
+
+    // Abonnements — création publique (rattaché à la page "clients" : pas
+    // de page dédiée, c'est une sous-fonction de la gestion clientèle)
+    match /abonnements/{id} {
+      allow read: if hasPageAccess('clients') ||
+        (isAuthenticated() && resource.data.clientUid == request.auth.uid);
+      // 🔧 CORRECTIF BUG BLOQUANT : cette règle exigeait un champ nommé
+      // "frequence", qui n'existe nulle part dans le code — la boutique
+      // (soumettreAbonnement() dans index.html) ET l'admin (admin.html)
+      // utilisent tous les deux de façon cohérente un champ nommé "freq".
+      // Résultat : CHAQUE tentative d'abonnement, pour n'importe quel
+      // client, échouait avec "Missing or insufficient permissions" — le
+      // document envoyé ne contenait jamais de champ "frequence", donc
+      // request.resource.data.get('frequence', '').size() > 0 était
+      // toujours faux. On aligne la règle sur le vrai nom de champ utilisé
+      // par le code plutôt que l'inverse (renommer "freq" en "frequence"
+      // dans les deux apps casserait tous les affichages/filtres existants
+      // qui lisent déjà .freq).
+      allow create: if request.resource.data.get('tel', '') is string &&
+        request.resource.data.get('tel', '').size() > 0 &&
+        request.resource.data.keys().hasAny(['prenom', 'nom']) &&
+        (
+          (request.resource.data.get('items', []) is list && request.resource.data.get('items', []).size() > 0) ||
+          (request.resource.data.get('produits', []) is list && request.resource.data.get('produits', []).size() > 0)
+        ) &&
+        request.resource.data.get('freq', '') is string &&
+        request.resource.data.get('freq', '').size() > 0;
+      allow update: if hasAccess('clients', 'update') ||
+        (isAuthenticated() && resource.data.clientUid == request.auth.uid &&
+         request.resource.data.diff(resource.data).affectedKeys()
+           .hasOnly(['statut', 'updatedAt']));
+      allow delete: if isAdmin();
+    }
+
+    // Avis — création publique, admin modère
+    match /avis/{id} {
+      allow read: if true;
+      // ✅ CORRECTIF : validation renforcée à la création (anti-spam v10)
+      // Note obligatoire 1–5, nom et commentaire typés et bornés en longueur.
+      allow create: if request.resource.data.keys().hasAny(['note', 'nom', 'commentaire']) &&
+        request.resource.data.get('note', 0) is number &&
+        request.resource.data.get('note', 0) >= 1 &&
+        request.resource.data.get('note', 0) <= 5 &&
+        // 'auteur' est le champ utilisé par index.html ; 'nom' en fallback pour compatibilité
+        request.resource.data.get('auteur', request.resource.data.get('nom', '')) is string &&
+        request.resource.data.get('auteur', request.resource.data.get('nom', '')).size() <= 100 &&
+        request.resource.data.get('commentaire', '') is string &&
+        request.resource.data.get('commentaire', '').size() <= 2000;
+      // 🔒 SÉCURITÉ MAXIMALE : update ouvert via hasAccess (ROLES_DEF donne
+      // 'update'/'publish' à 'commercial' sur la page 'avis' — modération
+      // au quotidien). delete reste isAdmin() uniquement : aucun rôle
+      // non-admin n'a 'delete' par défaut, et la suppression d'un avis est
+      // irréversible (contrairement à le masquer via un champ "publie").
+      allow update: if hasAccess('avis', 'update');
+      allow delete: if isAdmin();
+    }
+
+    // Livraisons — admin gère, agents avec accès à la page voient/gèrent
+    match /livraisons/{id} {
+      allow read: if hasPageAccess('livraisons');
+      // 🔒 SÉCURITÉ MAXIMALE : create et update vérifient désormais chacun
+      // leur action propre (au lieu de réutiliser 'create' pour les deux,
+      // ce qui fonctionnait par coïncidence avec les permissions actuelles
+      // mais resterait correct uniquement par hasard si elles changeaient).
+      allow create: if hasAccess('livraisons', 'create');
+      allow update: if hasAccess('livraisons', 'update');
+      allow delete: if isAdmin();
+    }
+
+    // Settings — lecture publique
+    match /settings/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // ── CONFIG — Canal Admin ↔ Boutique ──────────────────────────
+    match /config/main {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /config/notif_boutique {
+      allow read: if true; // boutique lit les notifs admin
+      allow write: if isAdmin();
+    }
+    match /config/notif_admin {
+      allow read: if isAdmin();
+      // ✅ CORRECTIF : écriture publique limitée aux champs attendus de la boutique
+      // Empêche le spam / injection de données arbitraires.
+      // 🔒 NETTOYAGE (v9) : fusion des deux anciennes règles "allow write"
+      // redondantes (admin OU champs valides) en une seule condition avec
+      // isAdmin() en clause OR explicite — comportement strictement
+      // identique, juste plus lisible et sans duplication de logique.
+      // 🔒 CORRECTIF SÉCURITÉ : bornage des champs numériques/texte pour limiter
+      // le spam/abus de ce chemin d'écriture public (un visiteur anonyme peut
+      // toujours écrire ici pour notifier l'admin d'une nouvelle commande).
+      // Ne remplace pas un vrai rate-limit (recommandé : Firebase App Check).
+      allow write: if isAdmin() || (
+        request.resource.data.keys().hasOnly(['type', 'ts', 'src', 'payload', 'ref', 'statut', 'nb', 'pending', '_fsId', 'clientNom', 'clientTel', 'montant']) &&
+        request.resource.data.type is string &&
+        request.resource.data.type.size() <= 50 &&
+        request.resource.data.ts is number &&
+        request.resource.data.get('montant', 0) is number &&
+        request.resource.data.get('montant', 0) >= 0 &&
+        request.resource.data.get('montant', 0) < 100000000 &&
+        request.resource.data.get('clientNom', '') is string &&
+        request.resource.data.get('clientNom', '').size() <= 200 &&
+        request.resource.data.get('clientTel', '') is string &&
+        request.resource.data.get('clientTel', '').size() <= 30
+      );
+    }
+    match /config/livraison {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /config/flash {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /config/fidelite {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    // 🔒 CORRECTIF SÉCURITÉ (v10) : le catch-all /config/{docId} avait
+    // allow read: if true, ce qui donnait une lecture publique à tout futur
+    // document config créé sans règle dédiée. On ferme par défaut : seuls
+    // les documents explicitement listés ci-dessus (main, notif_boutique,
+    // notif_admin, livraison, flash, fidelite) restent publics. Tout nouveau
+    // document config non listé sera privé (isAdmin() uniquement) jusqu'à ce
+    // qu'une règle dédiée soit ajoutée.
+    match /config/{docId} {
+      allow read: if isAdmin();
+      allow write: if isAdmin();
+    }
+  }
+}

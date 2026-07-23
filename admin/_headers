@@ -1,0 +1,20 @@
+# Cloudflare Pages lit ce fichier automatiquement — à la racine du dossier
+# déployé (même niveau que index.html), donc dans admin/ pour ce projet.
+#
+# sw.js et manifest.json jamais mis en cache navigateur (CDC §5.3) — sinon
+# une mise à jour du Service Worker peut mettre du temps à se propager.
+
+/sw.js
+  Cache-Control: no-cache
+
+/manifest.json
+  Cache-Control: no-cache
+
+# En-têtes de sécurité de base. X-Frame-Options: DENY est particulièrement
+# important ici — l'admin ne doit jamais pouvoir être chargé dans une
+# frame (protection anti-clickjacking sur un panneau qui peut modifier
+# stock/commandes/clients).
+/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: strict-origin-when-cross-origin
